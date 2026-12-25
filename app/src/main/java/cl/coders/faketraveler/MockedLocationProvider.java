@@ -50,7 +50,7 @@ public class MockedLocationProvider {
     private void startup(@NonNull LocationManager lm, int powerUsage, int accuracy, int currentRetryCount) {
         if (currentRetryCount < MAX_RETRY_COUNT) {
             try {
-                shutdown();
+                remove(providerName, ctx);
                 lm.addTestProvider(providerName, false, false, false, false, false, true, true, powerUsage, accuracy);
                 lm.setTestProviderEnabled(providerName, true);
             } catch (Throwable t) {
@@ -91,12 +91,19 @@ public class MockedLocationProvider {
 
     /**
      * Removes the provider.
+     *
+     * @return whether the system uses its real provider again
      */
-    public void shutdown() {
+    public static boolean remove(@NonNull String name, @NonNull Context ctx) {
         try {
             LocationManager lm = (LocationManager) ctx.getSystemService(Context.LOCATION_SERVICE);
-            lm.removeTestProvider(providerName);
-        } catch (Throwable ignored) {
+            lm.removeTestProvider(name);
+            return true;
+        } catch (IllegalArgumentException e) {
+            return true; // Before Android 12: there is no such test provider
+        } catch (Throwable t) {
+            Log.e(TAG, "remove: ", t);
+            return false;
         }
     }
 
