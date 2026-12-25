@@ -30,6 +30,6 @@
     <string name="ActivityMore_HowToInstructions">长按您要位于地图中的位置，然后按“应用”按钮。该位置将相应地模拟一次或多次以在下面的配置。当模拟运行时，您可以通过长时间按照自己的位置来更改位置。要停止模拟位置，请按“停止”按钮。注意：您必须在开发人员选项中启用虚拟旅者为模拟位置应用程序。</string>
     <string name="ActivityMore_DMockLatLon">模拟运动？ （1/1 000 000°，0 =否）</string>
     <string name="ActivityMore_MapProvider">地图提供商（例如，\'openstreetMap \'）</string>
-    <string name="ActivityMore_MapProviderInfo">需要重新启动 - 可以在此处找到可能的值列表：https：//leaflet-extras.github.io/leaflet-providers/preview/</string>
+    <string name="ActivityMore_MapProviderInfo">可以在此处找到可能的值列表：https：//leaflet-extras.github.io/leaflet-providers/preview/</string>
     <string name="ActivityMore_LeafletLicense"><![CDATA[Both <a href="https://github.com/Leaflet/Leaflet/blob/main/LICENSE">Leaflet</a> and <a href="https://github.com/leaflet-extras/leaflet-providers/blob/master/license.md">Leaflet-providers</a> are licensed under the BSD 2-Clause License.]]></string>
 </resources>

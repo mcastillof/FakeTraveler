@@ -8,31 +8,34 @@ import static cl.coders.faketraveler.SharedPrefsUtil.getDouble;
 import static cl.coders.faketraveler.SharedPrefsUtil.migrateOldPreferences;
 import static cl.coders.faketraveler.SharedPrefsUtil.putDouble;
 
+import android.Manifest;
 import android.annotation.SuppressLint;
-import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
-import android.content.ServiceConnection;
 import android.content.SharedPreferences;
 import android.content.SharedPreferences.Editor;
 import android.content.pm.PackageInfo;
+import android.content.pm.PackageManager;
 import android.content.pm.PackageManager.NameNotFoundException;
 import android.location.Location;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
-import android.os.IBinder;
 import android.text.Editable;
 import android.text.TextWatcher;
 import android.util.Log;
+import android.view.inputmethod.EditorInfo;
 import android.webkit.WebChromeClient;
 import android.webkit.WebView;
 import android.widget.EditText;
+import android.widget.TextView;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.annotation.StringRes;
 import androidx.appcompat.app.AppCompatActivity;
+import androidx.core.app.ActivityCompat;
+import androidx.core.content.ContextCompat;
 import androidx.core.graphics.Insets;
 import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowInsetsCompat;
@@ -45,7 +48,7 @@ import java.text.DecimalFormatSymbols;
 import java.util.Locale;
 
 
-public class MainActivity extends AppCompatActivity implements ServiceConnection {
+public class MainActivity extends AppCompatActivity {
 
     @NonNull
     public static final String sharedPrefKey = "cl.coders.faketraveler.sharedprefs";
@@ -63,7 +66,7 @@ public class MainActivity extends AppCompatActivity implements ServiceConnection
     private SourceChange srcChange = NONE;
 
     @Nullable
-    private MockedLocationService.MockedBinder binder = null;
+    private MockState shownState;
 
     // Config
     private int version;
@@ -75,8 +78,9 @@ public class MainActivity extends AppCompatActivity implements ServiceConnection
     private double dLat;
     private double dLng;
     private boolean mockSpeed;
-    private long endTime;
     private String mapProvider;
+
+    private String loadedMapProvider;
 
     @Override
     @SuppressLint("SetJavaScriptEnabled") // XSS unlikely an issue here...
@@ -103,8 +107,12 @@ public class MainActivity extends AppCompatActivity implements ServiceConnection
         editTextLng = findViewById(R.id.editTextLng);
 
         buttonApplyStop.setOnClickListener(view -> {
-            Intent intent = new Intent(this, MockedLocationService.class);
-            bindService(intent, this, BIND_AUTO_CREATE);
+            if (isMocking()) {
+                MockedLocationService.stop(this);
+            } else {
+                shownState = null;
+                applyLocation();
+            }
         });
         buttonSettings.setOnClickListener(view -> {
             Intent myIntent = new Intent(getBaseContext(), MoreActivity.class);
@@ -178,14 +186,16 @@ public class MainActivity extends AppCompatActivity implements ServiceConnection
             }
         });
 
-        //2do check running on start?
-        if (endTime > System.currentTimeMillis()) {
-            changeButtonToStop();
-        } else {
-            endTime = 0;
-            saveSettings();
-        }
+        TextView.OnEditorActionListener applyWhenDone = (view, actionId, event) -> {
+            if (actionId == EditorInfo.IME_ACTION_DONE && isMocking()) applyLocation();
+            return false;
+        };
+        editTextLat.setOnEditorActionListener(applyWhenDone);
+        editTextLng.setOnEditorActionListener(applyWhenDone);
 
+        shownState = MockedLocationService.getMockState().getValue();
+        MockedLocationService.getMockState().observe(this, this::onMockStateChange);
+        MockedLocationService.getMovedLocation().observe(this, this::onMovedLocationChange);
     }
 
     @Override
@@ -193,6 +203,10 @@ public class MainActivity extends AppCompatActivity implements ServiceConnection
         super.onResume();
         context = getApplicationContext();
         loadSharedPrefs();
+        if (!mapProvider.equals(loadedMapProvider)) loadMap();
+
+        // The process was killed while mocking: the system still uses the mocked location
+        if (!isMocking() && MockSession.load(this) != null) MockedLocationService.start(this);
     }
 
     @Override
@@ -201,11 +215,6 @@ public class MainActivity extends AppCompatActivity implements ServiceConnection
 
         loadSharedPrefs();
         applyIntentOrDefault(intent);
-    }
-
-    @Override
-    public void onDestroy() {
-        super.onDestroy();
     }
 
     /**
@@ -226,7 +235,6 @@ public class MainActivity extends AppCompatActivity implements ServiceConnection
         dLat = getDouble(sharedPref, "dLat", 0);
         dLng = getDouble(sharedPref, "dLng", 0);
         mockSpeed = sharedPref.getBoolean("mockSpeed", true);
-        endTime = sharedPref.getLong("endTime", 0);
         mapProvider = sharedPref.getString("mapProvider", MapProviderUtil.getDefaultMapProvider(Locale.getDefault()));
 
         if (version != currentVersion) {
@@ -247,19 +255,20 @@ public class MainActivity extends AppCompatActivity implements ServiceConnection
         putDouble(editor, "dLat", dLat);
         putDouble(editor, "dLng", dLng);
         editor.putBoolean("mockSpeed", mockSpeed);
-        editor.putLong("endTime", endTime);
         editor.putString("mapProvider", mapProvider);
 
         editor.apply();
     }
 
     private void applyIntentOrDefault(Intent intent) {
+        boolean newLocation = false;
         String intentData = intent.getDataString();
         if (intentData != null) {
             try {
                 GeoUri uri = GeoUri.parse(intentData);
                 Log.i(MainActivity.class.toString(), "Received geo intent: " + uri);
                 if (uri != null) {
+                    newLocation = true;
                     lat = uri.lat();
                     lng = uri.lng();
                     Double zoomTmp = uri.zoom();
@@ -271,7 +280,13 @@ public class MainActivity extends AppCompatActivity implements ServiceConnection
         }
 
         setLatLng(lat, lng, LOAD);
+        loadMap();
 
+        if (newLocation && isMocking()) applyLocation();
+    }
+
+    private void loadMap() {
+        loadedMapProvider = mapProvider;
         webView.loadUrl(Uri.parse("file:///android_asset/map.html").buildUpon()
                 .appendQueryParameter("lat", "" + lat)
                 .appendQueryParameter("lng", "" + lng)
@@ -281,8 +296,12 @@ public class MainActivity extends AppCompatActivity implements ServiceConnection
                 .toString());
     }
 
+    private boolean isMocking() {
+        return MockedLocationService.getMockState().getValue() == MockState.MOCKED;
+    }
+
     /**
-     * Apply a mocked location, and start an alarm to keep doing it if mockCount is > 1
+     * Mock the location in the text fields, and keep doing it until it was mocked mockCount times.
      * This method is called when "Apply" button is pressed.
      */
     protected void applyLocation() {
@@ -291,19 +310,41 @@ public class MainActivity extends AppCompatActivity implements ServiceConnection
             return;
         }
 
-        lat = Double.parseDouble(editTextLat.getText().toString());
-        lng = Double.parseDouble(editTextLng.getText().toString());
-
-        if (binder != null) {
-            float[] speed = {0};
-            if (mockSpeed) {
-                Location.distanceBetween(lat, lng, lat + dLat / 1000000, lng + dLng / 1000000, speed);
-                speed[0] /= mockFrequency * 1000L;
-            }
-            binder.startMock(lng, lat, dLng / 1000000, dLat / 1000000, mockFrequency * 1000L, mockCount, speed[0]);
-            endTime = System.currentTimeMillis() + (mockCount - 1L) * mockFrequency * 1000L;
-            saveSettings();
+        try {
+            lat = Double.parseDouble(editTextLat.getText().toString());
+            lng = Double.parseDouble(editTextLng.getText().toString());
+        } catch (NumberFormatException e) {
+            showSnackbar(R.string.MainActivity_NoLatLong);
+            return;
         }
+        saveSettings();
+
+        float[] speed = {0};
+        if (mockSpeed) {
+            Location.distanceBetween(lat, lng, lat + dLat / 1000000, lng + dLng / 1000000, speed);
+            speed[0] /= mockFrequency * 1000L;
+        }
+        new MockSession(lat, lng, dLat / 1000000, dLng / 1000000, mockFrequency, mockCount, speed[0]).save(this);
+        MockedLocationService.start(this);
+        askForNotifications();
+    }
+
+    /**
+     * Without this permission mocking works as well, but its notification stays hidden.
+     */
+    private void askForNotifications() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return;
+        String permission = Manifest.permission.POST_NOTIFICATIONS;
+        if (ContextCompat.checkSelfPermission(this, permission) != PackageManager.PERMISSION_GRANTED) {
+            ActivityCompat.requestPermissions(this, new String[]{permission}, 0);
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, @NonNull String[] permissions, @NonNull int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        // Shows the notification of the mock which is already running
+        if (isMocking()) MockedLocationService.start(this);
     }
 
     /**
@@ -339,32 +380,6 @@ public class MainActivity extends AppCompatActivity implements ServiceConnection
         webView.loadUrl("javascript:setOnMap(" + lat + "," + lng + ");");
     }
 
-    /**
-     * Changes the button to Apply, and its behavior.
-     */
-    void changeButtonToApply() {
-        buttonApplyStop.setText(context.getResources().getString(R.string.ActivityMain_Apply));
-        buttonApplyStop.setOnClickListener(view -> {
-            if (binder == null) {
-                Intent intent = new Intent(this, MockedLocationService.class);
-                bindService(intent, this, BIND_AUTO_CREATE);
-            } else {
-                binder.continueMock();
-            }
-        });
-    }
-
-    /**
-     * Changes the button to Stop, and its behavior.
-     */
-    void changeButtonToStop() {
-        buttonApplyStop.setText(context.getResources().getString(R.string.ActivityMain_Stop));
-        buttonApplyStop.setOnClickListener(view -> {
-            unbindService(this);
-            disconnectService();
-        });
-    }
-
     public void setZoom(double zoom) {
         this.zoom = zoom;
         saveSettings();
@@ -392,48 +407,23 @@ public class MainActivity extends AppCompatActivity implements ServiceConnection
         }
 
         saveSettings();
+        if (srcChange == CHANGE_FROM_MAP && isMocking()) applyLocation();
     }
 
-    @Override
-    public void onServiceConnected(ComponentName name, IBinder service) {
-        binder = (MockedLocationService.MockedBinder) service;
-        binder.mockState.observe(this, this::onMockedStateChange);
-        binder.mockedLocation.observe(this, this::onMockedLocationChange);
+    private void onMockStateChange(@NonNull MockState state) {
+        buttonApplyStop.setText(state == MockState.MOCKED ? R.string.ActivityMain_Stop : R.string.ActivityMain_Apply);
+
+        if (state == shownState) return;
+        shownState = state;
+        showSnackbar(switch (state) {
+            case NOT_MOCKED -> R.string.MainActivity_MockStopped;
+            case MOCKED -> R.string.MainActivity_MockApplied;
+            case MOCK_ERROR -> R.string.MainActivity_MockNotApplied;
+        });
     }
 
-    @Override
-    public void onServiceDisconnected(ComponentName name) {
-        disconnectService();
-    }
-
-    private void disconnectService() {
-        if (binder == null) return;
-        binder.mockState.removeObservers(this);
-        binder.mockedLocation.removeObservers(this);
-        binder = null;
-        indicateMockStop();
-    }
-
-    private void onMockedStateChange(MockState state) {
-        switch (state) {
-            case NOT_MOCKED -> indicateMockStop();
-            case SERVICE_BOUND -> applyLocation();
-            case MOCKED -> {
-                changeButtonToStop();
-                showSnackbar(R.string.MainActivity_MockApplied);
-            }
-            case MOCK_ERROR -> showSnackbar(R.string.MainActivity_MockNotApplied);
-        }
-
-    }
-
-    private void indicateMockStop() {
-        showSnackbar(R.string.MainActivity_MockStopped);
-        changeButtonToApply();
-    }
-
-    private void onMockedLocationChange(Location location) {
-        setMapMarker(location.getLatitude(), location.getLongitude());
+    private void onMovedLocationChange(@Nullable Location location) {
+        if (location != null) setMapMarker(location.getLatitude(), location.getLongitude());
     }
 
     public enum SourceChange {

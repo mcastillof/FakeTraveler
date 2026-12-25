@@ -1,155 +1,244 @@
 package cl.coders.faketraveler;
 
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
 import android.app.Service;
+import android.content.Context;
 import android.content.Intent;
+import android.content.pm.ServiceInfo;
 import android.location.Location;
 import android.location.LocationManager;
-import android.os.Binder;
 import android.os.Build;
+import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
 import android.util.Log;
 
 import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
+import androidx.core.app.NotificationCompat;
+import androidx.core.app.ServiceCompat;
+import androidx.core.content.ContextCompat;
 import androidx.lifecycle.LiveData;
 import androidx.lifecycle.MutableLiveData;
 
 import java.util.ArrayList;
-import java.util.Collections;
-import java.util.HashSet;
 import java.util.List;
-import java.util.Set;
-import java.util.Timer;
-import java.util.TimerTask;
 
+/**
+ * Mocks the stored {@link MockSession} until it ends or the user stops it, no matter whether the
+ * app is still open.
+ */
 public class MockedLocationService extends Service {
 
     @NonNull
     private static final String TAG = MockedLocationService.class.getSimpleName();
+    @NonNull
+    private static final String ACTION_STOP = "cl.coders.faketraveler.STOP";
+    @NonNull
+    private static final String CHANNEL_ID = "mocking";
+    private static final int NOTIFICATION_ID = 1;
+    // Receivers may ignore a location which is older than a few seconds
+    private static final long REFRESH_MILLIS = 1000L;
 
+    // Only written by the service, so that every screen shows what is really going on
     @NonNull
-    protected final MutableLiveData<MockState> mockState = new MutableLiveData<>();
+    private static final MutableLiveData<MockState> mockState = new MutableLiveData<>(MockState.NOT_MOCKED);
     @NonNull
-    protected final MutableLiveData<Location> mockedLocation = new MutableLiveData<>();
+    private static final MutableLiveData<Location> movedLocation = new MutableLiveData<>();
 
     @NonNull
     private final List<MockedLocationProvider> providers = new ArrayList<>();
+    @NonNull
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    @NonNull
+    private final Runnable tick = this::tick;
+
+    private MockSession session;
+    private int secondsUntilNext;
 
     @NonNull
-    private final Timer timer = new Timer();
-    @NonNull
-    private final Set<TimerTask> tasks = Collections.synchronizedSet(new HashSet<>());
+    static LiveData<MockState> getMockState() {
+        return mockState;
+    }
 
+    /**
+     * The current location of a moving mock, null as long as it has not moved.
+     */
     @NonNull
+    static LiveData<Location> getMovedLocation() {
+        return movedLocation;
+    }
+
+    /**
+     * Mocks the stored session. A mock which is already running switches over to it.
+     */
+    static void start(@NonNull Context context) {
+        ContextCompat.startForegroundService(context, new Intent(context, MockedLocationService.class));
+    }
+
+    static void stop(@NonNull Context context) {
+        context.stopService(new Intent(context, MockedLocationService.class));
+    }
+
+    @Nullable
     @Override
     public IBinder onBind(Intent intent) {
-        indicateBinding();
-        return new MockedBinder(this);
+        return null;
     }
 
     @Override
-    public boolean onUnbind(Intent intent) {
-        Log.d(TAG, "Mock is finished");
-        for (TimerTask t : tasks)
-            t.cancel();
-        tasks.clear();
-        for (MockedLocationProvider prov : providers)
-            prov.shutdown();
-        providers.clear();
-        mockState.postValue(MockState.NOT_MOCKED);
-        return super.onUnbind(intent);
-    }
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        if (intent != null && ACTION_STOP.equals(intent.getAction())) {
+            stopSelf();
+            return START_NOT_STICKY;
+        }
 
-    private void indicateBinding() {
-        mockState.postValue(MockState.SERVICE_BOUND);
-    }
+        // The intent is null if the system restarted the service after killing the process
+        enterForeground();
+        session = MockSession.load(this);
+        if (session == null) {
+            stopSelf();
+            return START_NOT_STICKY;
+        }
 
-    protected void startMockedService(double longitude, double latitude, double longitudeDistance, double latitudeDistance, long mockMilli, int maxTime, float mockSpeed) {
+        handler.removeCallbacks(tick);
+        movedLocation.setValue(null);
         try {
-            providers.clear();
-            providers.add(new MockedLocationProvider(LocationManager.GPS_PROVIDER, this));
-            providers.add(new MockedLocationProvider(LocationManager.NETWORK_PROVIDER, this));
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                providers.add(new MockedLocationProvider(LocationManager.FUSED_PROVIDER, this));
-            }
-
-            MockedTask mockedTask = new MockedTask(longitude, latitude, longitudeDistance, latitudeDistance, maxTime, mockSpeed);
-            timer.schedule(mockedTask, 0L, mockMilli);
-            tasks.add(mockedTask);
-            mockState.postValue(MockState.MOCKED);
-        } catch (SecurityException e) {
-            Log.e(TAG, "Could not construct mock location providers!", e);
-            mockState.postValue(MockState.MOCK_ERROR);
+            if (providers.isEmpty()) addProviders();
+            pushLocation();
+        } catch (SecurityException | IllegalArgumentException e) {
+            fail(e);
+            return START_NOT_STICKY;
         }
+        mockState.setValue(MockState.MOCKED);
+        secondsUntilNext = session.intervalSeconds();
+        handler.postDelayed(tick, REFRESH_MILLIS);
+        return START_STICKY;
     }
 
-    class MockedTask extends TimerTask {
-        private final float speed;
-        private double longitude;
-        private double latitude;
-        private final double longitudeMockedDistance;
-        private final double latitudeMockedDistance;
-        private final int maxLocationTimes;
-        private int currentTimes = 0;
-
-        public MockedTask(double longitude, double latitude, double longitudeMockedDistance, double latitudeMockedDistance, int maxTimes, float mockSpeed) {
-            this.longitude = longitude;
-            this.latitude = latitude;
-            this.longitudeMockedDistance = longitudeMockedDistance;
-            this.latitudeMockedDistance = latitudeMockedDistance;
-            this.maxLocationTimes = maxTimes;
-            this.speed = mockSpeed;
+    @Override
+    public void onDestroy() {
+        handler.removeCallbacks(tick);
+        MockSession.clear(this);
+        movedLocation.setValue(null);
+        if (!removeProviders()) {
+            mockState.setValue(MockState.MOCK_ERROR);
+        } else if (mockState.getValue() == MockState.MOCKED) {
+            mockState.setValue(MockState.NOT_MOCKED);
         }
+        super.onDestroy();
+    }
 
-        @Override
-        public void run() {
-            Location value = new Location(LocationManager.GPS_PROVIDER);
-            value.setLongitude(longitude);
-            value.setLatitude(latitude);
-            if (speed > 0) {
-                value.setSpeed(speed);
-                value.setAccuracy(0.1f);
-                value.setTime(System.currentTimeMillis());
-
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    value.setSpeedAccuracyMetersPerSecond(0.01f);
-                }
-            }
-
-            mockedLocation.postValue(value);
-            for (MockedLocationProvider prov : providers)
-                prov.pushLocation(latitude, longitude);
-            ++currentTimes;
-            if (maxLocationTimes != 0 && maxLocationTimes == currentTimes) {
-                this.cancel();
+    private void tick() {
+        if (--secondsUntilNext <= 0) {
+            MockSession next = session.next();
+            if (next == null) {
                 stopSelf();
-                mockState.postValue(MockState.NOT_MOCKED);
+                return;
             }
-            latitude += latitudeMockedDistance;
-            longitude += longitudeMockedDistance;
+            session = next;
+            session.save(this);
+            secondsUntilNext = session.intervalSeconds();
+            if (session.isMoving()) publishMovedLocation();
         }
+
+        try {
+            pushLocation();
+        } catch (SecurityException | IllegalArgumentException e) {
+            fail(e);
+            return;
+        }
+        handler.postDelayed(tick, REFRESH_MILLIS);
     }
 
-    public static class MockedBinder extends Binder {
-        @NonNull
-        private final MockedLocationService service;
-        @NonNull
-        public final LiveData<MockState> mockState;
-        @NonNull
-        public final LiveData<Location> mockedLocation;
+    /**
+     * The app is no longer selected as mock location app or another one removed the providers.
+     */
+    private void fail(@NonNull RuntimeException e) {
+        Log.e(TAG, "Could not mock location!", e);
+        mockState.setValue(MockState.MOCK_ERROR);
+        stopSelf();
+    }
 
-        public MockedBinder(@NonNull MockedLocationService service) {
-            this.service = service;
-            this.mockState = service.mockState;
-            this.mockedLocation = service.mockedLocation;
+    @NonNull
+    private static List<String> providerNames() {
+        List<String> names = new ArrayList<>();
+        names.add(LocationManager.GPS_PROVIDER);
+        names.add(LocationManager.NETWORK_PROVIDER);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            names.add(LocationManager.FUSED_PROVIDER);
+        }
+        return names;
+    }
+
+    private void addProviders() {
+        for (String name : providerNames())
+            providers.add(new MockedLocationProvider(name, this));
+    }
+
+    /**
+     * Removes the providers by name, as an earlier process may have left them behind.
+     */
+    private boolean removeProviders() {
+        providers.clear();
+        boolean removed = true;
+        for (String name : providerNames())
+            removed &= MockedLocationProvider.remove(name, this);
+        return removed;
+    }
+
+    private void pushLocation() {
+        for (MockedLocationProvider prov : providers)
+            prov.pushLocation(session.lat(), session.lng());
+    }
+
+    private void publishMovedLocation() {
+        Location value = new Location(LocationManager.GPS_PROVIDER);
+        value.setLatitude(session.lat());
+        value.setLongitude(session.lng());
+        if (session.speed() > 0) {
+            value.setSpeed(session.speed());
+            value.setAccuracy(0.1f);
+            value.setTime(System.currentTimeMillis());
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                value.setSpeedAccuracyMetersPerSecond(0.01f);
+            }
+        }
+        movedLocation.setValue(value);
+    }
+
+    private void enterForeground() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            NotificationChannel channel = new NotificationChannel(CHANNEL_ID,
+                    getString(R.string.MainActivity_MockLocRunning), NotificationManager.IMPORTANCE_LOW);
+            channel.setShowBadge(false);
+            getSystemService(NotificationManager.class).createNotificationChannel(channel);
         }
 
-        public void continueMock() {
-            service.indicateBinding();
-        }
+        int flags = Build.VERSION.SDK_INT >= Build.VERSION_CODES.M ? PendingIntent.FLAG_IMMUTABLE : 0;
+        PendingIntent open = PendingIntent.getActivity(this, 0, new Intent(this, MainActivity.class), flags);
+        PendingIntent stop = PendingIntent.getService(this, 0,
+                new Intent(this, MockedLocationService.class).setAction(ACTION_STOP), flags);
 
-        public void startMock(double longitude, double latitude, double longitudeDistance, double latitudeDistance, long mockMilli, int maxTimes, float mockSpeed) {
-            service.startMockedService(longitude, latitude, longitudeDistance, latitudeDistance, mockMilli, maxTimes, mockSpeed);
-        }
+        Notification notification = new NotificationCompat.Builder(this, CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_location_on)
+                .setContentTitle(getString(R.string.MainActivity_MockLocRunning))
+                .setContentIntent(open)
+                .addAction(0, getString(R.string.ActivityMain_Stop), stop)
+                .setOngoing(true)
+                .setOnlyAlertOnce(true)
+                .setPriority(NotificationCompat.PRIORITY_LOW)
+                .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
+                .build();
+
+        // The location type would need a granted location permission, but the app only sends locations
+        int type = Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE
+                ? ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE : 0;
+        ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, type);
     }
 
 }
