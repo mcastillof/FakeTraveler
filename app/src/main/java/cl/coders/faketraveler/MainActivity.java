@@ -192,6 +192,9 @@ public class MainActivity extends AppCompatActivity {
         super.onResume();
         context = getApplicationContext();
         loadSharedPrefs();
+
+        // The process was killed while mocking: the system still uses the mocked location
+        if (!isMocking() && MockSession.load(this) != null) MockedLocationService.start(this);
     }
 
     @Override
