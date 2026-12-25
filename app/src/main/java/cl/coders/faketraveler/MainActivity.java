@@ -80,6 +80,8 @@ public class MainActivity extends AppCompatActivity {
     private boolean mockSpeed;
     private String mapProvider;
 
+    private String loadedMapProvider;
+
     @Override
     @SuppressLint("SetJavaScriptEnabled") // XSS unlikely an issue here...
     protected void onCreate(Bundle savedInstanceState) {
@@ -201,6 +203,7 @@ public class MainActivity extends AppCompatActivity {
         super.onResume();
         context = getApplicationContext();
         loadSharedPrefs();
+        if (!mapProvider.equals(loadedMapProvider)) loadMap();
 
         // The process was killed while mocking: the system still uses the mocked location
         if (!isMocking() && MockSession.load(this) != null) MockedLocationService.start(this);
@@ -277,7 +280,13 @@ public class MainActivity extends AppCompatActivity {
         }
 
         setLatLng(lat, lng, LOAD);
+        loadMap();
 
+        if (newLocation && isMocking()) applyLocation();
+    }
+
+    private void loadMap() {
+        loadedMapProvider = mapProvider;
         webView.loadUrl(Uri.parse("file:///android_asset/map.html").buildUpon()
                 .appendQueryParameter("lat", "" + lat)
                 .appendQueryParameter("lng", "" + lng)
@@ -285,8 +294,6 @@ public class MainActivity extends AppCompatActivity {
                 .appendQueryParameter("provider", mapProvider)
                 .build()
                 .toString());
-
-        if (newLocation && isMocking()) applyLocation();
     }
 
     private boolean isMocking() {
