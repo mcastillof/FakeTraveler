@@ -35,6 +35,7 @@
             android:layout_weight="10"
             android:ems="10"
             android:hint="@string/ActivityMain_Long"
+            android:imeOptions="actionDone"
             android:inputType="numberSigned|numberDecimal"
             app:layout_flexGrow="10" />
 

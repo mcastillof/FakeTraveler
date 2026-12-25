@@ -24,9 +24,11 @@ import android.os.Bundle;
 import android.text.Editable;
 import android.text.TextWatcher;
 import android.util.Log;
+import android.view.inputmethod.EditorInfo;
 import android.webkit.WebChromeClient;
 import android.webkit.WebView;
 import android.widget.EditText;
+import android.widget.TextView;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
@@ -182,6 +184,13 @@ public class MainActivity extends AppCompatActivity {
             }
         });
 
+        TextView.OnEditorActionListener applyWhenDone = (view, actionId, event) -> {
+            if (actionId == EditorInfo.IME_ACTION_DONE && isMocking()) applyLocation();
+            return false;
+        };
+        editTextLat.setOnEditorActionListener(applyWhenDone);
+        editTextLng.setOnEditorActionListener(applyWhenDone);
+
         shownState = MockedLocationService.getMockState().getValue();
         MockedLocationService.getMockState().observe(this, this::onMockStateChange);
         MockedLocationService.getMovedLocation().observe(this, this::onMovedLocationChange);
@@ -249,12 +258,14 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void applyIntentOrDefault(Intent intent) {
+        boolean newLocation = false;
         String intentData = intent.getDataString();
         if (intentData != null) {
             try {
                 GeoUri uri = GeoUri.parse(intentData);
                 Log.i(MainActivity.class.toString(), "Received geo intent: " + uri);
                 if (uri != null) {
+                    newLocation = true;
                     lat = uri.lat();
                     lng = uri.lng();
                     Double zoomTmp = uri.zoom();
@@ -274,6 +285,8 @@ public class MainActivity extends AppCompatActivity {
                 .appendQueryParameter("provider", mapProvider)
                 .build()
                 .toString());
+
+        if (newLocation && isMocking()) applyLocation();
     }
 
     private boolean isMocking() {
@@ -290,8 +303,13 @@ public class MainActivity extends AppCompatActivity {
             return;
         }
 
-        lat = Double.parseDouble(editTextLat.getText().toString());
-        lng = Double.parseDouble(editTextLng.getText().toString());
+        try {
+            lat = Double.parseDouble(editTextLat.getText().toString());
+            lng = Double.parseDouble(editTextLng.getText().toString());
+        } catch (NumberFormatException e) {
+            showSnackbar(R.string.MainActivity_NoLatLong);
+            return;
+        }
         saveSettings();
 
         float[] speed = {0};
@@ -382,6 +400,7 @@ public class MainActivity extends AppCompatActivity {
         }
 
         saveSettings();
+        if (srcChange == CHANGE_FROM_MAP && isMocking()) applyLocation();
     }
 
     private void onMockStateChange(@NonNull MockState state) {
