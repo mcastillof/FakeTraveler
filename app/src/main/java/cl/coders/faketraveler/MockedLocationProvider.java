@@ -85,7 +85,6 @@ public class MockedLocationProvider {
             mockLocation.setVerticalAccuracyMeters(0.1F);
             mockLocation.setSpeedAccuracyMetersPerSecond(0.01F);
         }
-        Log.d(TAG, "pushLocation: " + lat + ", " + lon);
         lm.setTestProviderLocation(providerName, mockLocation);
     }
 

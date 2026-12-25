@@ -40,6 +40,8 @@ public class MockedLocationService extends Service {
     @NonNull
     private static final String CHANNEL_ID = "mocking";
     private static final int NOTIFICATION_ID = 1;
+    // Receivers may ignore a location which is older than a few seconds
+    private static final long REFRESH_MILLIS = 1000L;
 
     // Only written by the service, so that every screen shows what is really going on
     @NonNull
@@ -55,6 +57,7 @@ public class MockedLocationService extends Service {
     private final Runnable tick = this::tick;
 
     private MockSession session;
+    private int secondsUntilNext;
 
     @NonNull
     static LiveData<MockState> getMockState() {
@@ -111,7 +114,8 @@ public class MockedLocationService extends Service {
             return START_NOT_STICKY;
         }
         mockState.setValue(MockState.MOCKED);
-        handler.postDelayed(tick, session.intervalSeconds() * 1000L);
+        secondsUntilNext = session.intervalSeconds();
+        handler.postDelayed(tick, REFRESH_MILLIS);
         return START_STICKY;
     }
 
@@ -129,14 +133,17 @@ public class MockedLocationService extends Service {
     }
 
     private void tick() {
-        MockSession next = session.next();
-        if (next == null) {
-            stopSelf();
-            return;
+        if (--secondsUntilNext <= 0) {
+            MockSession next = session.next();
+            if (next == null) {
+                stopSelf();
+                return;
+            }
+            session = next;
+            session.save(this);
+            secondsUntilNext = session.intervalSeconds();
+            if (session.isMoving()) publishMovedLocation();
         }
-        session = next;
-        session.save(this);
-        if (session.isMoving()) publishMovedLocation();
 
         try {
             pushLocation();
@@ -144,7 +151,7 @@ public class MockedLocationService extends Service {
             fail(e);
             return;
         }
-        handler.postDelayed(tick, session.intervalSeconds() * 1000L);
+        handler.postDelayed(tick, REFRESH_MILLIS);
     }
 
     /**
